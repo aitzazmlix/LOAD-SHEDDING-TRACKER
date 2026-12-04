@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import smtplib
 from datetime import datetime, timezone, timedelta
 from email.mime.text import MIMEText
@@ -19,6 +20,14 @@ BASE_URL = "https://pitc.com.pk"
 
 STATE_FILE = "state.json"
 REPORT_HOURS = [6, 12, 21]  # 6:00 AM, 12:00 PM, 9:00 PM PKT
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Connection": "keep-alive",
+    "Referer": "https://pitc.com.pk"
+}
 
 
 def load_state():
@@ -40,17 +49,28 @@ def save_state(state):
 
 def fetch_page():
     session = requests.Session()
-    headers = {"User-Agent": "Mozilla/5.0"}
-    resp = session.get(DIRECT_URL, headers=headers, timeout=25)
-    if FEEDER_CODE not in resp.text or "Feeder Status" not in resp.text:
-        resp = session.get(BASE_URL, headers=headers, timeout=25)
-        soup = BeautifulSoup(resp.text, "html.parser")
-        token_input = soup.find("input", {"name": "_token"})
-        payload = {"feeder_code": FEEDER_CODE}
-        if token_input:
-            payload["_token"] = token_input.get("value", "")
-        resp = session.post(BASE_URL, data=payload, headers=headers, timeout=25)
-    return resp.text
+    last_err = None
+
+    for attempt in range(3):
+        try:
+            resp = session.get(DIRECT_URL, headers=HEADERS, timeout=25)
+            if FEEDER_CODE in resp.text and "Feeder Status" in resp.text:
+                return resp.text
+
+            resp = session.get(BASE_URL, headers=HEADERS, timeout=25)
+            soup = BeautifulSoup(resp.text, "html.parser")
+            token_input = soup.find("input", {"name": "_token"})
+            payload = {"feeder_code": FEEDER_CODE}
+            if token_input:
+                payload["_token"] = token_input.get("value", "")
+            resp = session.post(BASE_URL, data=payload, headers=HEADERS, timeout=25)
+            return resp.text
+        except Exception as e:
+            last_err = e
+            time.sleep(3)
+
+    print(f"[{full_ts}] Warning: PITC unreachable ({last_err}). Skipping this check.")
+    return None
 
 
 def parse_status(html):
@@ -81,7 +101,6 @@ def parse_status(html):
 
 
 def extract_off_datetime(details, fallback_dt):
-    """Extracts exact HH:MM (and optional AM/PM) printed next to Feeder Status: OFF."""
     m = re.search(r"(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?", details, re.IGNORECASE)
     if not m:
         return fallback_dt
@@ -101,7 +120,6 @@ def extract_off_datetime(details, fallback_dt):
 
 
 def calculate_restored_time(off_dt, hourly_actual, fallback_on_dt):
-    """Sums actual outage minutes from the OFF hour onward and adds to OFF time."""
     if not hourly_actual:
         return fallback_on_dt, None
 
@@ -175,40 +193,43 @@ def main():
     state = load_state()
 
     html = fetch_page()
-    status, details, hourly_actual = parse_status(html)
-    state["last_hourly_actual"] = hourly_actual
+    if html:
+        status, details, hourly_actual = parse_status(html)
+        state["last_hourly_actual"] = hourly_actual
 
-    if status == "OFF" and state["current_status"] != "OFF":
-        off_dt = extract_off_datetime(details, now)
-        state["active_outage"] = {
-            "off_iso": off_dt.isoformat(),
-            "off_time_str": off_dt.strftime("%I:%M %p"),
-            "details": details if details else "No reason listed"
-        }
-        state["current_status"] = "OFF"
+        if status == "OFF" and state["current_status"] != "OFF":
+            off_dt = extract_off_datetime(details, now)
+            state["active_outage"] = {
+                "off_iso": off_dt.isoformat(),
+                "off_time_str": off_dt.strftime("%I:%M %p"),
+                "details": details if details else "No reason listed"
+            }
+            state["current_status"] = "OFF"
 
-    elif status == "ON" and state["current_status"] == "OFF":
-        ao = state.get("active_outage")
-        if ao:
-            off_dt = datetime.fromisoformat(ao["off_iso"])
-            on_dt, duration = calculate_restored_time(off_dt, hourly_actual, now)
-            on_str = on_dt.strftime("%I:%M %p")
-            dur_text = f"{duration} mins" if duration else "exact mins pending"
-            summary_line = (
-                f"OFF at {ao['off_time_str']} -> ON at {on_str} "
-                f"(Duration: {dur_text} | Reason: {ao['details']})"
-            )
-        else:
-            summary_line = f"Turned ON around {now.strftime('%I:%M %p')}"
+        elif status == "ON" and state["current_status"] == "OFF":
+            ao = state.get("active_outage")
+            if ao:
+                off_dt = datetime.fromisoformat(ao["off_iso"])
+                on_dt, duration = calculate_restored_time(off_dt, hourly_actual, now)
+                on_str = on_dt.strftime("%I:%M %p")
+                dur_text = f"{duration} mins" if duration else "exact mins pending"
+                summary_line = (
+                    f"OFF at {ao['off_time_str']} -> ON at {on_str} "
+                    f"(Duration: {dur_text} | Reason: {ao['details']})"
+                )
+            else:
+                summary_line = f"Turned ON around {now.strftime('%I:%M %p')}"
 
-        state["events"].append(summary_line)
-        state["active_outage"] = None
-        state["current_status"] = "ON"
+            state["events"].append(summary_line)
+            state["active_outage"] = None
+            state["current_status"] = "ON"
 
-    elif status == "ON" and state["current_status"] == "UNKNOWN":
-        state["current_status"] = "ON"
+        elif status == "ON" and state["current_status"] == "UNKNOWN":
+            state["current_status"] = "ON"
 
-    # Send report at 6 AM, 12 PM, and 9 PM PKT
+        print(f"[{full_ts}] Status: {status} | Details: {details}")
+
+    # Send report at 6 AM, 12 PM, and 9 PM PKT even if a single fetch hiccuped
     if now.hour in REPORT_HOURS and now.minute < 20:
         slot_id = f"{today_str}_{now.hour}"
         if slot_id not in state.get("sent_slots", []):
@@ -219,7 +240,6 @@ def main():
             state["events"] = []
 
     save_state(state)
-    print(f"[{full_ts}] Status: {status} | Details: {details}")
 
 
 if __name__ == "__main__":
